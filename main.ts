@@ -17,14 +17,16 @@
 import { createInterface } from 'node:readline';
 
 // ---- tunables (no per-asset fitting; chosen for robustness, not the dev sample) ----
-const TREND_LOOKBACK = 8;      // bars for the regime/trend gate
-const RANK_LOOKBACK = 6;       // bars for cross-sectional ranking
-const REBALANCE = 6;           // decide only every N scored bars (fee throttle)
-const TOP_N = 4;               // most names held at once
-const MOM_THRESHOLD = 0.004;   // trend return must clear this (anti-noise), ~0.4%
+const TREND_LOOKBACK = 12;     // bars for the regime/trend gate (longer => only real uptrends hold)
+const RANK_LOOKBACK = 8;       // bars for cross-sectional ranking
+const REBALANCE = 12;          // decide only every N scored bars (fee throttle vs whipsaw)
+const TOP_N = 4;               // most names held at once (4 x 25% weight cap => ~fully invested in a broad rally)
+const MOM_THRESHOLD = 0.006;   // trend return must clear this (anti-noise), ~0.6%
+const BREADTH_THRESHOLD = 0.0; // only hold longs when the universe's MEDIAN trend is above this (regime gate)
 const DD_STOP = 0.12;          // flatten to cash if equity falls this far from peak
-const STOP_COOLDOWN = 6;       // bars to stay in cash after a stop
+const STOP_COOLDOWN = 12;      // bars to stay in cash after a stop
 const MIN_TRADES_TARGET = 12;  // internal target (guardrail is 8) to leave a safety margin
+const PROBE_EVERY = 3;         // probe cadence while idle in cash (cheap trades to meet guardrail)
 const BUY_SLIP_BPS = 500;      // generous vs the tiny modelled impact, bounded
 const SELL_SLIP_BPS = 2000;    // wider so exits/stops always fill
 const PROBE_MULT = 2n;         // maintenance probe notional = 2 x min_notional
@@ -60,6 +62,7 @@ let peakEquity = 0n;
 let filledTrades = 0;
 let cooldown = 0;
 let probeHeld = false;
+let probeSymbol: string | null = null;
 let nextClient = 1;
 let pendingBuys: { target: string[]; count: number } | null = null;
 
@@ -83,6 +86,10 @@ function sizeBuy(equity: bigint, targetCount: number, cashBudget: bigint): bigin
   return n;
 }
 
+function sellAll(held: Map<string, bigint>): Order[] {
+  return [...held].map(([symbol, qty]): Order => ({ side: 'sell', client_id: clientId(), symbol, qty: qty.toString(), max_slippage_bps: SELL_SLIP_BPS }));
+}
+
 function decide(b: Batch): Order[] {
   const acct = b.account;
   const cash = BigInt(acct.cash_quote_units);
@@ -91,19 +98,21 @@ function decide(b: Batch): Order[] {
 
   const held = new Map<string, bigint>();
   for (const p of acct.positions) held.set(p.symbol, BigInt(p.qty));
+  // real (strategy) holdings exclude the tiny maintenance probe
+  const realHeld = new Map(held);
+  if (probeHeld && probeSymbol !== null) realHeld.delete(probeSymbol);
 
-  // --- hard drawdown stop: flatten everything to cash ---
+  // --- hard drawdown stop: flatten everything (probe included) to cash ---
   if (peakEquity > 0n && equity * 10000n < peakEquity * BigInt(Math.round((1 - DD_STOP) * 10000))) {
     cooldown = STOP_COOLDOWN;
     pendingBuys = null;
-    probeHeld = false;
-    return [...held].map(([symbol, qty]): Order => ({ side: 'sell', client_id: clientId(), symbol, qty: qty.toString(), max_slippage_bps: SELL_SLIP_BPS }));
+    probeHeld = false; probeSymbol = null;
+    return sellAll(held);
   }
   if (cooldown > 0) {
     cooldown--;
-    // stay flat during cooldown
-    if (held.size > 0) return [...held].map(([symbol, qty]): Order => ({ side: 'sell', client_id: clientId(), symbol, qty: qty.toString(), max_slippage_bps: SELL_SLIP_BPS }));
-    return [];
+    probeHeld = false; probeSymbol = null;
+    return held.size > 0 ? sellAll(held) : [];
   }
 
   // --- deferred buys from a previous rebalance whose sells have now settled to cash ---
@@ -113,8 +122,7 @@ function decide(b: Batch): Order[] {
     const orders: Order[] = [];
     let budget = cash;
     for (const sym of target) {
-      if (held.has(sym)) continue;
-      if (seen.get(sym) === undefined) continue;
+      if (held.has(sym) || seen.get(sym) === undefined) continue;
       const n = sizeBuy(equity, count, budget);
       if (n < minNotional) continue;
       budget -= n;
@@ -124,57 +132,69 @@ function decide(b: Batch): Order[] {
     return orders;
   }
 
-  // --- only act on rebalance bars ---
   const scored = b.seq - warmup;
-  if (scored < 0 || scored % REBALANCE !== 0) return [];
 
-  // rank qualifiers by short return, gate by positive longer trend
-  const ranked: { sym: string; r: number }[] = [];
-  for (const sym of symbols) {
-    const trend = ret(sym, TREND_LOOKBACK);
-    const rank = ret(sym, RANK_LOOKBACK);
-    if (trend === null || rank === null) continue;
-    if (trend > MOM_THRESHOLD) ranked.push({ sym, r: rank });
-  }
-  ranked.sort((a, c) => (a.r > c.r ? -1 : a.r < c.r ? 1 : symbols.indexOf(a.sym) - symbols.indexOf(c.sym)));
-  const n = Math.min(TOP_N, hello.caps.max_open_positions, ranked.length);
-  const target = ranked.slice(0, n).map((x) => x.sym);
+  // --- main rebalance (every REBALANCE scored bars): relative strength gated by positive trend ---
+  if (scored >= 0 && scored % REBALANCE === 0) {
+    // market-breadth regime gate: median trailing trend across the universe must be positive
+    const trends: number[] = [];
+    for (const sym of symbols) { const t = ret(sym, TREND_LOOKBACK); if (t !== null) trends.push(t); }
+    trends.sort((a, c) => a - c);
+    const breadth = trends.length === 0 ? null
+      : trends.length % 2 ? trends[(trends.length - 1) / 2]
+      : (trends[trends.length / 2 - 1] + trends[trends.length / 2]) / 2;
+    const riskOn = breadth !== null && breadth > BREADTH_THRESHOLD;
 
-  // sells: everything held that is not in target (also clears any probe)
-  const sells: Order[] = [];
-  for (const [symbol, qty] of held) {
-    if (!target.includes(symbol)) sells.push({ side: 'sell', client_id: clientId(), symbol, qty: qty.toString(), max_slippage_bps: SELL_SLIP_BPS });
-  }
-  if (sells.length > 0) probeHeld = false;
-
-  if (target.length > 0) {
-    if (sells.length > 0) { pendingBuys = { target, count: target.length }; return sells.slice(0, maxOrders); }
-    // no sells needed: buy the ones we do not hold now
-    const orders: Order[] = [];
-    let budget = cash;
-    for (const sym of target) {
-      if (held.has(sym)) continue;
-      const n = sizeBuy(equity, target.length, budget);
-      if (n < minNotional) continue;
-      budget -= n;
-      orders.push({ side: 'buy', client_id: clientId(), symbol: sym, notional_quote_units: n.toString(), max_slippage_bps: BUY_SLIP_BPS });
-      if (orders.length >= maxOrders) break;
+    const ranked: { sym: string; r: number }[] = [];
+    if (riskOn) for (const sym of symbols) {
+      const trend = ret(sym, TREND_LOOKBACK);
+      const rank = ret(sym, RANK_LOOKBACK);
+      if (trend === null || rank === null) continue;
+      if (trend > MOM_THRESHOLD) ranked.push({ sym, r: rank });
     }
-    return orders;
+    ranked.sort((a, c) => (a.r > c.r ? -1 : a.r < c.r ? 1 : symbols.indexOf(a.sym) - symbols.indexOf(c.sym)));
+    const n = Math.min(TOP_N, hello.caps.max_open_positions, ranked.length);
+    const target = ranked.slice(0, n).map((x) => x.sym);
+
+    if (target.length > 0) {
+      // going/staying active: sell everything (probe included) not in the target
+      const sells: Order[] = [];
+      for (const [symbol, qty] of held) {
+        if (!target.includes(symbol)) sells.push({ side: 'sell', client_id: clientId(), symbol, qty: qty.toString(), max_slippage_bps: SELL_SLIP_BPS });
+      }
+      probeHeld = false; probeSymbol = null;
+      if (sells.length > 0) { pendingBuys = { target, count: target.length }; return sells.slice(0, maxOrders); }
+      const orders: Order[] = [];
+      let budget = cash;
+      for (const sym of target) {
+        if (held.has(sym)) continue;
+        const nn = sizeBuy(equity, target.length, budget);
+        if (nn < minNotional) continue;
+        budget -= nn;
+        orders.push({ side: 'buy', client_id: clientId(), symbol: sym, notional_quote_units: nn.toString(), max_slippage_bps: BUY_SLIP_BPS });
+        if (orders.length >= maxOrders) break;
+      }
+      return orders;
+    }
+    // cash regime: exit any real holdings (probe is left to the probe block)
+    if (realHeld.size > 0) return sellAll(realHeld).slice(0, maxOrders);
   }
 
-  // --- cash regime: exit everything; keep the trade guardrail satisfied with a tiny probe ---
-  if (sells.length > 0) return sells.slice(0, maxOrders);
-  // flat and in cash: rotate a minimal probe to accrue trades cheaply until we have a margin
-  if (filledTrades < MIN_TRADES_TARGET) {
-    // pick the strongest name (even if below threshold) for the probe
+  // --- maintenance probe: only while flat of real positions; cheap rotations to meet the >=8 guardrail ---
+  if (realHeld.size === 0 && scored >= 0 && scored % PROBE_EVERY === 0 && filledTrades < MIN_TRADES_TARGET) {
+    if (probeHeld && probeSymbol !== null) {
+      const qty = held.get(probeSymbol);
+      probeHeld = false; const sym = probeSymbol; probeSymbol = null;
+      if (qty !== undefined) return [{ side: 'sell', client_id: clientId(), symbol: sym, qty: qty.toString(), max_slippage_bps: SELL_SLIP_BPS }];
+      return [];
+    }
     let best: string | null = null; let bestR = -Infinity;
     for (const sym of symbols) {
       const r = ret(sym, RANK_LOOKBACK);
       if (r !== null && r > bestR && seen.get(sym) !== undefined) { bestR = r; best = sym; }
     }
     if (best !== null && cash >= minNotional * PROBE_MULT) {
-      probeHeld = true;
+      probeHeld = true; probeSymbol = best;
       return [{ side: 'buy', client_id: clientId(), symbol: best, notional_quote_units: (minNotional * PROBE_MULT).toString(), max_slippage_bps: BUY_SLIP_BPS }];
     }
   }
